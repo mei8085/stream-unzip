@@ -163,10 +163,23 @@ def stream_unzip(
         return _decompress, _is_done, _num_unused
 
     def get_decompressor_deflate64():
-        uncompressed_chunks, is_done, num_bytes_unconsumed = stream_inflate64()
+        uncompressed_chunks, is_done, num_bytes_unconsumed = stream_inflate64(chunk_size)
 
         def _decompress(compressed_chunk):
-            yield from uncompressed_chunks((compressed_chunk,))
+            # stream_inflate64 cannot accept an empty chunk: its byte reader indexes into the
+            # chunk before checking it has any bytes, which would raise an IndexError. An empty
+            # transport chunk carries no data anyway, so skip it - this also keeps results
+            # independent of how the input bytes are split into chunks.
+            if not compressed_chunk:
+                return
+
+            try:
+                yield from uncompressed_chunks((compressed_chunk,))
+            except Exception as e:
+                # stream_inflate64 signals malformed bitstreams with its own exception types, and
+                # in some cases with built-in exceptions such as IndexError and TypeError. Normalise
+                # all of them into the archive's exception hierarchy rather than letting them leak.
+                raise DeflateError() from e
 
         return _decompress, is_done, num_bytes_unconsumed
 

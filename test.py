@@ -2,6 +2,7 @@ import asyncio
 import itertools
 import io
 import platform
+import struct
 import unittest
 import uuid
 import random
@@ -738,6 +739,95 @@ class TestStreamUnzip(unittest.TestCase):
             content = b''.join(chunks)
 
         self.assertEqual(content, b'Some content to be compressed and AES-encrypted\n' * 1000)
+
+    def test_deflate64_input_chunk_sizes(self):
+        # The same valid Deflate64 member must decompress identically regardless of how the
+        # input bytes are split into chunks, including empty chunks that transports can emit
+        input_sizes = [1, 7, 65536]
+        output_sizes = [1, 7, 65536]
+
+        with open('fixtures/7za_17_4_deflate64.zip', 'rb') as f:
+            zip_bytes = f.read()
+        expected = b'Some content to be compressed and AES-encrypted\n' * 1000
+
+        def yield_input(input_size):
+            for i in range(0, len(zip_bytes), input_size):
+                yield zip_bytes[i:i + input_size]
+
+        def yield_input_with_empty_chunks():
+            # An empty chunk before, inside, and after the compressed body
+            yield zip_bytes[:30]
+            yield b''
+            yield zip_bytes[30:200]
+            yield b''
+            yield b''
+            yield zip_bytes[200:]
+            yield b''
+
+        for input_size, output_size in itertools.product(input_sizes, output_sizes):
+            with self.subTest(input_size=input_size, output_size=output_size):
+                files = [
+                    (name, size, b''.join(chunks))
+                    for name, size, chunks in stream_unzip(yield_input(input_size), chunk_size=output_size)
+                ]
+                self.assertEqual(files, [(b'content.txt', len(expected), expected)])
+
+        files = [
+            (name, size, b''.join(chunks))
+            for name, size, chunks in stream_unzip(yield_input_with_empty_chunks())
+        ]
+        self.assertEqual(files, [(b'content.txt', len(expected), expected)])
+
+    def test_deflate64_output_size(self):
+        with open('fixtures/7za_17_4_deflate64.zip', 'rb') as f:
+            zip_bytes = f.read()
+
+        all_smaller = True
+        for output_size in (1, 7, 65536):
+            for _, _, chunks in stream_unzip(iter((zip_bytes,)), chunk_size=output_size):
+                for chunk in chunks:
+                    all_smaller = all_smaller and len(chunk) <= output_size
+
+        self.assertTrue(all_smaller)
+
+    def test_deflate64_does_not_buffer_member(self):
+        # The decompressed member must be emitted as it is produced, not accumulated into a single
+        # chunk sized like the whole member. With an output chunk size smaller than the member, the
+        # member must therefore arrive as several bounded chunks rather than one member-sized one
+        with open('fixtures/7za_17_4_deflate64.zip', 'rb') as f:
+            zip_bytes = f.read()
+
+        emitted = []
+        for _, _, chunks in stream_unzip(iter((zip_bytes,)), chunk_size=1024):
+            for chunk in chunks:
+                emitted.append(len(chunk))
+
+        self.assertEqual(sum(emitted), 48000)
+        self.assertGreater(len(emitted), 1)
+        self.assertLessEqual(max(emitted), 1024)
+
+    def test_deflate64_bad_data(self):
+        # Malformed Deflate64 bitstreams must surface as DeflateError, never as exceptions from
+        # the underlying inflate library, regardless of how the bytes are chunked
+        with open('fixtures/7za_17_4_deflate64.zip', 'rb') as f:
+            zip_bytes = f.read()
+
+        # First byte of the compressed body: an invalid block type (b_type = 3)
+        local_header = zip_bytes.index(b'PK\x03\x04')
+        file_name_len, = struct.unpack('<H', zip_bytes[local_header + 26:local_header + 28])
+        body_start = local_header + 30 + file_name_len
+        corrupt = zip_bytes[:body_start] + b'\x06' + zip_bytes[body_start + 1:]
+
+        for input_size, output_size in itertools.product((1, 7, 65536), (1, 7, 65536)):
+            with self.subTest(input_size=input_size, output_size=output_size):
+                def yield_input(input_size=input_size):
+                    for i in range(0, len(corrupt), input_size):
+                        yield corrupt[i:i + input_size]
+
+                with self.assertRaises(DeflateError):
+                    for _, _, chunks in stream_unzip(yield_input(), chunk_size=output_size):
+                        for _ in chunks:
+                            pass
 
     def test_7z_password_data_descriptor(self):
         def yield_input():
