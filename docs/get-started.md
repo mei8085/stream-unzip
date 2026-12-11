@@ -44,3 +44,5 @@ for file_name, file_size, unzipped_chunks in stream_unzip(zipped_chunks()):
 ```
 
 The file name and file size are extracted as reported from the file. If you don't trust the creator of the ZIP file, these should be treated as untrusted input.
+
+The archive is only considered complete when its central directory and end of central directory records (including any Zip64 records) are complete and consistent with each other and with the member files already streamed. If the ZIP ends prematurely, or has extra content after it, an exception is raised rather than the archive being silently treated as finished. This validation is also fully streaming: the central directory entries and any archive comment are skipped as they pass through, so even archives with very many members, or a very large comment, do not have to fit in memory.

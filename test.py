@@ -2,6 +2,7 @@ import asyncio
 import itertools
 import io
 import platform
+import struct
 import unittest
 import uuid
 import random
@@ -18,6 +19,7 @@ from stream_unzip import (
     async_stream_unzip,
     stream_unzip,
     UnfinishedIterationError,
+    DataError,
     TruncatedDataError,
     UnsupportedFlagsError,
     UnsupportedCompressionTypeError,
@@ -421,6 +423,207 @@ class TestStreamUnzip(unittest.TestCase):
     def test_not_zip(self):
         with self.assertRaises(UnexpectedSignatureError):
             next(stream_unzip([b'This is not a zip file']))
+
+    def test_complete_archive_with_comment(self):
+        def zip_bytes(comment):
+            file = io.BytesIO()
+            with zipfile.ZipFile(file, 'w', zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr('first.txt', b'first')
+                zf.writestr('second.txt', b'second')
+                zf.comment = comment
+            return file.getvalue()
+
+        for comment in (b'', b'a comment', b'\x00' * 1000):
+            with self.subTest(comment=comment[:10]):
+                files = [
+                    (name, size, b''.join(chunks))
+                    for name, size, chunks in stream_unzip([zip_bytes(comment)])
+                ]
+                self.assertEqual(files, [
+                    (b'first.txt', 5, b'first'),
+                    (b'second.txt', 6, b'second'),
+                ])
+
+    def test_truncated_after_members(self):
+        # The bug this guards against: the archive ended as soon as a central directory or end of
+        # central directory signature was seen, so a stream that was cut off just after the
+        # members "succeeded". Every truncation, including ones that leave a valid-looking
+        # signature at the end, must instead be an error
+        file = io.BytesIO()
+        with zipfile.ZipFile(file, 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('first.txt', b'first')
+            zf.writestr('second.txt', b'second')
+        zip_bytes = file.getvalue()
+
+        for cut in range(1, len(zip_bytes)):
+            with self.subTest(cut=cut):
+                with self.assertRaises(DataError):
+                    for _, _, chunks in stream_unzip([zip_bytes[:cut]]):
+                        for _ in chunks:
+                            pass
+
+    def test_extra_content_after_archive(self):
+        file = io.BytesIO()
+        with zipfile.ZipFile(file, 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('first.txt', b'first')
+        zip_bytes = file.getvalue()
+
+        for extra in (b'\x00', b'x', b'PK\x05\x06', b'PK\x01\x02' + b'\x00' * 18):
+            with self.subTest(extra=extra):
+                with self.assertRaises(DataError):
+                    for _, _, chunks in stream_unzip([zip_bytes + extra]):
+                        for _ in chunks:
+                            pass
+
+    def test_end_of_central_directory_not_self_consistent(self):
+        file = io.BytesIO()
+        with zipfile.ZipFile(file, 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('first.txt', b'first')
+            zf.writestr('second.txt', b'second')
+        zip_bytes = file.getvalue()
+        eocd = zip_bytes.rfind(b'PK\x05\x06')
+
+        def patched(fmt, offset, value):
+            b = bytearray(zip_bytes)
+            struct.pack_into(fmt, b, eocd + offset, value)
+            return bytes(b)
+
+        cases = (
+            patched('<H', 8, 3),          # num entries this disk
+            patched('<H', 10, 3),         # num entries total
+            patched('<I', 12, 1),         # size of central directory
+            patched('<I', 16, 1),         # offset of central directory
+            patched('<H', 4, 1),          # disk number
+        )
+        for b in cases:
+            with self.assertRaises(DataError):
+                for _, _, chunks in stream_unzip([b]):
+                    for _ in chunks:
+                        pass
+
+    def test_zip64_end_records(self):
+        # Build a small Zip64 archive by hand, including the end of central directory record,
+        # Zip64 end of central directory record, and Zip64 locator, optionally with an
+        # "extensible data sector" in the Zip64 record
+        def build(extensible_data_sector, classic_has_sentinel_values):
+            file = io.BytesIO()
+            with zipfile.ZipFile(file, 'w', zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr('first.txt', b'first')
+                zf.writestr('second.txt', b'second')
+            zip_bytes = file.getvalue()
+
+            eocd = zip_bytes.rfind(b'PK\x05\x06')
+            body = zip_bytes[:eocd]
+            _, _, _, _, num_entries, size_of_central_directory, offset_of_central_directory, _ = \
+                struct.unpack('<4sHHHHIIH', zip_bytes[eocd:eocd + 22])
+
+            zip64_end_of_central_directory_offset = len(body)
+            zip64_end_of_central_directory = struct.pack(
+                '<4sQHHIIQQQQ',
+                b'PK\x06\x06', 44 + len(extensible_data_sector), 45, 45, 0, 0,
+                num_entries, num_entries, size_of_central_directory, offset_of_central_directory,
+            ) + extensible_data_sector
+            locator = struct.pack('<4sIQI', b'PK\x06\x07', 0, zip64_end_of_central_directory_offset, 1)
+            if classic_has_sentinel_values:
+                classic = struct.pack('<4sHHHHIIH', b'PK\x05\x06', 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+            else:
+                classic = struct.pack(
+                    '<4sHHHHIIH', b'PK\x05\x06', 0, 0,
+                    num_entries, num_entries, size_of_central_directory, offset_of_central_directory, 0,
+                )
+            return body + zip64_end_of_central_directory + locator + classic
+
+        for extensible_data_sector in (b'', b'extensible data sector'):
+            for classic_has_sentinel_values in (True, False):
+                with self.subTest(
+                    extensible_data_sector=extensible_data_sector,
+                    classic_has_sentinel_values=classic_has_sentinel_values,
+                ):
+                    files = [
+                        (name, size, b''.join(chunks))
+                        for name, size, chunks in stream_unzip([build(
+                            extensible_data_sector, classic_has_sentinel_values,
+                        )])
+                    ]
+                    self.assertEqual(files, [
+                        (b'first.txt', 5, b'first'),
+                        (b'second.txt', 6, b'second'),
+                    ])
+
+    def test_zip64_end_records_disabled(self):
+        file = io.BytesIO()
+        with zipfile.ZipFile(file, 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('first.txt', b'first')
+        zip_bytes = file.getvalue()
+
+        eocd = zip_bytes.rfind(b'PK\x05\x06')
+        body = zip_bytes[:eocd]
+        _, _, _, _, num_entries, size_of_central_directory, offset_of_central_directory, _ = \
+            struct.unpack('<4sHHHHIIH', zip_bytes[eocd:eocd + 22])
+        zip64_end_of_central_directory = struct.pack(
+            '<4sQHHIIQQQQ', b'PK\x06\x06', 44, 45, 45, 0, 0, num_entries, num_entries,
+            size_of_central_directory, offset_of_central_directory,
+        )
+        locator = struct.pack('<4sIQI', b'PK\x06\x07', 0, len(body), 1)
+        classic = struct.pack('<4sHHHHIIH', b'PK\x05\x06', 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+
+        with self.assertRaises(UnsupportedZip64Error):
+            for _, _, chunks in stream_unzip([body + zip64_end_of_central_directory + locator + classic], allow_zip64=False):
+                for _ in chunks:
+                    pass
+
+    def test_zip64_end_records_truncated(self):
+        # The classic record defers to Zip64 records by using sentinel values, but no Zip64
+        # records are present, so the archive is truncated
+        file = io.BytesIO()
+        with zipfile.ZipFile(file, 'w', zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr('first.txt', b'first')
+        zip_bytes = file.getvalue()
+
+        eocd = zip_bytes.rfind(b'PK\x05\x06')
+        b = bytearray(zip_bytes)
+        struct.pack_into('<HH', b, eocd + 8, 0xFFFF, 0xFFFF)
+
+        with self.assertRaises(TruncatedDataError):
+            for _, _, chunks in stream_unzip([bytes(b)]):
+                for _ in chunks:
+                    pass
+
+    def test_many_members(self):
+        # Large numbers of members must be streamed in order without the central directory being
+        # held in memory, and the total number of members must match the end record
+        num_members = 2000
+        file = io.BytesIO()
+        with zipfile.ZipFile(file, 'w', zipfile.ZIP_STORED) as zf:
+            for i in range(num_members):
+                zf.writestr(f'{i:05d}', b'x')
+        zip_bytes = file.getvalue()
+
+        names = [
+            name
+            for name, _, chunks in stream_unzip([zip_bytes])
+            for _ in chunks
+        ]
+        self.assertEqual(names, [f'{i:05d}'.encode() for i in range(num_members)])
+
+    def test_65535_members_classic_counts(self):
+        # Exactly 65535 members is the largest number the classic end record can represent, and
+        # its counts equal the value used to signal Zip64. A classic record with these counts and
+        # no Zip64 records is complete, so must succeed
+        num_members = 65535
+        file = io.BytesIO()
+        with zipfile.ZipFile(file, 'w', zipfile.ZIP_STORED) as zf:
+            for i in range(num_members):
+                zf.writestr(f'{i:05d}', b'x')
+        zip_bytes = file.getvalue()
+
+        num_streamed = sum(
+            1
+            for _, _, chunks in stream_unzip([zip_bytes])
+            for _ in chunks
+        )
+        self.assertEqual(num_streamed, num_members)
+
 
     def test_python_zip64(self):
         def yield_input():

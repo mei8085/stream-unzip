@@ -139,11 +139,11 @@ Exceptions raised by the source iterable are passed through the `stream_unzip.st
 
             - **TruncatedDataError**
 
-                The stream of bytes ended unexpectedly.
+                The stream of bytes ended unexpectedly, or the archive is not complete. For example, if the central directory or the end of central directory records are missing, cut short, or disagree with the member files that were streamed.
 
             - **UnexpectedSignatureError**
 
-                Each section of a ZIP file starts with a _signature_, and an unexpected one was encountered.
+                Each section of a ZIP file starts with a _signature_, and an unexpected one was encountered. This includes content that follows the end of the archive: a complete archive has nothing after its end of central directory record and comment.
 
             - **MissingExtraError**
 

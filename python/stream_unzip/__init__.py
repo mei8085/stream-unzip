@@ -42,9 +42,23 @@ def stream_unzip(
     zip64_size_signature = b'\x01\x00'
     aes_extra_signature = b'\x01\x99'
     central_directory_signature = b'PK\x01\x02'
+    zip64_end_of_central_directory_signature = b'PK\x06\x06'
+    zip64_end_of_central_directory_locator_signature = b'PK\x06\x07'
     end_of_central_directory_signature = b'PK\x05\x06'
+    central_directory_header_struct = Struct('<HHHHHHIIIHHHHHII')
+    zip64_end_of_central_directory_struct = Struct('<QHHIIQQQQ')
+    zip64_end_of_central_directory_locator_struct = Struct('<IQI')
+    end_of_central_directory_struct = Struct('<HHHHIIH')
     unsigned_short = Struct('<H')
     unsigned_long_long = Struct('<Q')
+
+    # Sentinel values used in the "classic" end of central directory record to signal that the
+    # real value is held in a Zip64 end of central directory record
+    max_unsigned_short = 0xFFFF
+    max_unsigned_long = 0xFFFFFFFF
+    # The "size" field of a Zip64 end of central directory record counts the bytes that follow
+    # it, which is at least the length of its fixed-size part (44)
+    zip64_end_of_central_directory_base_size = zip64_end_of_central_directory_struct.size - 8
 
     dd_optional_signature = b'PK\x07\x08'
     dd_struct_32 = Struct('<0sIII4s')
@@ -99,6 +113,20 @@ def stream_unzip(
         def _get_num(num):
             return b''.join(_yield_num(num))
 
+        def _skip_num(num):
+            nonlocal chunk, offset, offset_from_start
+
+            # Like _get_num but without building a bytes instance, so binary data such as a
+            # central directory entry's name, extra, comment, or the archive comment is never
+            # held in memory
+            while num:
+                if offset == len(chunk):
+                    chunk, offset = _next()
+                to_skip = min(num, len(chunk) - offset)
+                offset += to_skip
+                num -= to_skip
+                offset_from_start += to_skip
+
         def _return_num_unused(num_unused):
             nonlocal offset, offset_from_start
             offset -= num_unused
@@ -114,7 +142,7 @@ def stream_unzip(
         def _get_offset_from_start():
             return offset_from_start
 
-        return _yield_all, _get_num, _return_num_unused, _return_bytes_unused, _get_offset_from_start
+        return _yield_all, _get_num, _skip_num, _return_num_unused, _return_bytes_unused, _get_offset_from_start
 
     def get_decompressor_none(num_bytes):
         num_decompressed = 0
@@ -473,19 +501,150 @@ def stream_unzip(
             
         return file_name, uncompressed_size, checked_bytes
 
+    def check_end_of_central_directory(signature, get_num, skip_num, get_offset_from_start):
+        # Validate the archive's closing sections, which are streamed exactly once and in order:
+        # the central directory entries, then for Zip64 archives the Zip64 end record and its
+        # locator, and finally the classic end of central directory record and the archive
+        # comment. `signature` holds the four bytes already read that start the first of these
+        # sections. Every section is checked to be complete and to agree with the others, and the
+        # archive must end exactly at the end of the comment: nothing missing, and nothing extra.
+        # Nothing is buffered: each structure's fixed-size metadata is parsed, and all
+        # variable-length content (names, extra, comments, and a Zip64 record's extensible data
+        # sector) is skipped as the stream flows past it, so the comment and directories never
+        # have to fit in memory
+        multiple_disk_error = b'Multiple disks / spanning is not supported'
+
+        def next_signature():
+            return get_num(len(central_directory_signature))
+
+        # The central directory starts immediately after the local file headers
+        central_directory_start = get_offset_from_start() - len(signature)
+        num_entries = 0
+
+        while signature != end_of_central_directory_signature and signature != zip64_end_of_central_directory_signature:
+            if signature != central_directory_signature:
+                raise UnexpectedSignatureError(signature)
+
+            (
+                version_made_by, version_needed, flags, compression, mod_time, mod_date,
+                crc_32, compressed_size, uncompressed_size, file_name_len, extra_field_len,
+                file_comment_len, disk_number_start, internal_attributes, external_attributes,
+                local_file_header_offset,
+            ) = central_directory_header_struct.unpack(get_num(central_directory_header_struct.size))
+
+            if disk_number_start != 0:
+                raise DataError(multiple_disk_error)
+
+            # The variable-length parts of the entry are skipped, so are never held in memory
+            skip_num(file_name_len + extra_field_len + file_comment_len)
+
+            num_entries += 1
+            signature = next_signature()
+
+        end_records_start = get_offset_from_start() - len(signature)
+
+        # A Zip64 archive has a Zip64 end record and locator before the classic end record. Its
+        # presence is signalled by the signature, not by sentinel values in the classic record,
+        # because the classic record can hold the real values even when the Zip64 records exist
+        zip64 = signature == zip64_end_of_central_directory_signature
+        if zip64:
+            if not allow_zip64:
+                raise UnsupportedZip64Error()
+
+            (
+                size, version_made_by, version_needed, disk_number, disk_with_central_directory,
+                num_entries_this_disk, num_entries_total,
+                size_of_central_directory, offset_of_central_directory,
+            ) = zip64_end_of_central_directory_struct.unpack(get_num(zip64_end_of_central_directory_struct.size))
+
+            # The size counts the bytes that follow the field, and must be at least the length of
+            # the fixed-size part of the record: any smaller and the record would overlap what
+            # follows it
+            if size < zip64_end_of_central_directory_base_size:
+                raise TruncatedDataError()
+
+            # Any "extensible data sector" is part of the record, and is skipped to find the locator
+            skip_num(size - zip64_end_of_central_directory_base_size)
+
+            if disk_number != 0 or disk_with_central_directory != 0 or num_entries_this_disk != num_entries_total:
+                raise DataError(multiple_disk_error)
+
+            zip64_end_of_central_directory_start = end_records_start
+            signature = next_signature()
+            if signature != zip64_end_of_central_directory_locator_signature:
+                raise UnexpectedSignatureError(signature)
+
+            (
+                disk_with_zip64_end_of_central_directory, zip64_end_of_central_directory_offset, total_disks,
+            ) = zip64_end_of_central_directory_locator_struct.unpack(get_num(zip64_end_of_central_directory_locator_struct.size))
+
+            if disk_with_zip64_end_of_central_directory != 0 or total_disks != 1:
+                raise DataError(multiple_disk_error)
+
+            # The locator must point at the Zip64 end record immediately before it
+            if zip64_end_of_central_directory_offset != zip64_end_of_central_directory_start:
+                raise UnexpectedSignatureError()
+
+            signature = next_signature()
+
+        if signature != end_of_central_directory_signature:
+            raise UnexpectedSignatureError(signature)
+
+        (
+            disk_number, disk_with_central_directory, num_entries_this_disk, num_entries_total_classic,
+            size_of_central_directory_classic, offset_of_central_directory_classic, comment_length,
+        ) = end_of_central_directory_struct.unpack(get_num(end_of_central_directory_struct.size))
+
+        if disk_number != 0 or disk_with_central_directory != 0 or num_entries_this_disk != num_entries_total_classic:
+            raise DataError(multiple_disk_error)
+
+        if not zip64:
+            num_entries_total = num_entries_total_classic
+            size_of_central_directory = size_of_central_directory_classic
+            offset_of_central_directory = offset_of_central_directory_classic
+
+        # The comment is the last thing in the archive: it is skipped rather than read, so is not
+        # held in memory, and it must run exactly to the end of the stream. Reading any byte
+        # after it means there is extra content after the archive
+        skip_num(comment_length)
+        try:
+            extra = get_num(1)
+        except TruncatedDataError:
+            pass
+        else:
+            raise UnexpectedSignatureError(extra)
+
+        # The end records must agree with the directory that was actually streamed: it must start
+        # where they say it does (immediately after the local file headers), span exactly the size
+        # they give, and hold exactly the number of entries they give. A mismatch is truncation
+        # rather than a foreign signature when a field still holds the all-ones value that defers
+        # to Zip64 records which are not present
+        actual_size_of_central_directory = end_records_start - central_directory_start
+        if (
+            offset_of_central_directory != central_directory_start
+            or size_of_central_directory != actual_size_of_central_directory
+            or num_entries_total != num_entries
+        ):
+            if (
+                offset_of_central_directory == max_unsigned_long
+                or size_of_central_directory == max_unsigned_long
+                or num_entries_total == max_unsigned_short
+            ):
+                raise TruncatedDataError()
+            raise UnexpectedSignatureError()
+
     def all():
-        yield_all, get_num, return_num_unused, return_bytes_unused, get_offset_from_start = get_byte_readers(zipfile_chunks)
+        yield_all, get_num, skip_num, return_num_unused, return_bytes_unused, get_offset_from_start = get_byte_readers(zipfile_chunks)
 
         while True:
             signature = get_num(len(local_file_header_signature))
             if signature == local_file_header_signature:
                 yield yield_file(yield_all, get_num, return_num_unused, return_bytes_unused, get_offset_from_start)
-            elif signature in (central_directory_signature, end_of_central_directory_signature):
-                for _ in yield_all():
-                    pass
-                break
             else:
-                raise UnexpectedSignatureError(signature)
+                # Not a local file header, so the archive's closing sections start here. The
+                # signature's bytes have already been read, so are passed to the validator
+                check_end_of_central_directory(signature, get_num, skip_num, get_offset_from_start)
+                break
 
     for file_name, file_size, unzipped_chunks in all():
         yield file_name, file_size, unzipped_chunks
